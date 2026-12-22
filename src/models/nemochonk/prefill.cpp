@@ -128,10 +128,97 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
     if (!req.images.empty()) {
         SEPPIA_CHECK(vision_ != nullptr,
                      "nemochonk::prefill: image supplied but vision encoder is not loaded");
-        enc_imgs.reserve(req.images.size());
+
+        const image::GridSpec vgrid = vision_grid_spec(vision_->config());
+        std::size_t total_out_bytes = 0;
+        std::size_t max_work_bytes = 0;
         for (const PromptImage& img : req.images) {
             SEPPIA_CHECK(img.rgb != nullptr && !img.rgb->empty(),
                          "nemochonk::prefill: empty image payload");
+            const image::GridDims gd = vgrid.dims(img.height_px, img.width_px);
+            total_out_bytes += static_cast<std::size_t>(gd.rows) *
+                               static_cast<std::size_t>(gd.cols) *
+                               static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t);
+            max_work_bytes = std::max(
+                max_work_bytes, vision_->measure_encode_scratch_bytes(img.height_px, img.width_px));
+        }
+        constexpr std::size_t k_vision_vram_headroom = std::size_t{64} << 20;
+        const std::size_t vision_need_bytes =
+            total_out_bytes + max_work_bytes + k_vision_vram_headroom;
+
+        struct VisionSpillBorrowGuard {
+            SpillMoe* spill = nullptr;
+            cuda::VmmReservoir* reservoir = nullptr;
+            Stream stream = nullptr;
+            std::size_t prev_lent = 0;
+            bool borrowed = false;
+            ~VisionSpillBorrowGuard() noexcept {
+                if (!borrowed || spill == nullptr) return;
+                try {
+                    (void)spill->set_kv_lend_bytes(prev_lent, stream);
+                    if (reservoir != nullptr) reservoir->clear();
+                } catch (...) {
+                    (void)cudaGetLastError();
+                }
+            }
+        } vision_borrow;
+
+        std::size_t free_now = 0;
+        std::size_t total_now = 0;
+        if (cudaMemGetInfo(&free_now, &total_now) == cudaSuccess) {
+            if (free_now < vision_need_bytes && state_->kv_reservoir.cached_bytes() > 0) {
+                state_->kv_reservoir.clear();
+                if (cudaMemGetInfo(&free_now, &total_now) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    free_now = 0;
+                }
+            }
+            if (free_now < vision_need_bytes &&
+                (state_->prefill_scratch.capacity_bytes() > 0 ||
+                 state_->prefill_io_arena.capacity_bytes() > 0 ||
+                 state_->prefill_taps_arena.capacity_bytes() > 0)) {
+                cuda::sync_setup(s);
+                state_->prefill_scratch = cuda::Arena{};
+                state_->prefill_io_arena = cuda::Arena{};
+                state_->prefill_taps_arena = cuda::Arena{};
+                state_->prefill_tok_dev = nullptr;
+                state_->prefill_emb_dev = nullptr;
+                state_->prefill_y_dev = nullptr;
+                state_->vision_break_emb_dev = nullptr;
+                state_->vision_end_emb_dev = nullptr;
+                state_->vision_special_tok_dev = nullptr;
+                state_->prefill_scratch_hwm = 0;
+                state_->dev_prefill_taps = nullptr;
+                state_->dev_prefill_taps_cap_rows = 0;
+                if (cudaMemGetInfo(&free_now, &total_now) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    free_now = 0;
+                }
+            }
+            if (free_now < vision_need_bytes && weights_->spill_moe != nullptr &&
+                !weights_->spill_moe->is_fallback_vmm()) {
+                if (state_->pending_spill_settle_rows > 0) {
+                    weights_->spill_moe->settle_accepted(state_->pending_spill_settle_rows);
+                    state_->pending_spill_settle_rows = 0;
+                }
+                const std::size_t prev_lent = weights_->spill_moe->lent_bytes();
+                const std::size_t deficit = vision_need_bytes - free_now;
+                (void)weights_->spill_moe->set_kv_lend_bytes(prev_lent + deficit, s);
+                state_->kv_reservoir.clear();
+                if (weights_->spill_moe->lent_bytes() > prev_lent) {
+                    vision_borrow.spill = weights_->spill_moe.get();
+                    vision_borrow.reservoir = &state_->kv_reservoir;
+                    vision_borrow.stream = s;
+                    vision_borrow.prev_lent = prev_lent;
+                    vision_borrow.borrowed = true;
+                }
+            }
+        } else {
+            (void)cudaGetLastError();
+        }
+
+        enc_imgs.reserve(req.images.size());
+        for (const PromptImage& img : req.images) {
             enc_imgs.push_back(vision_->encode(img.rgb->data(), img.height_px, img.width_px));
         }
     }
