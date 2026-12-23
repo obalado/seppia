@@ -135,9 +135,21 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
         rem_vram -= base_ckpt_bytes;
         rem_vram_no_elastic = vram::sat_sub(rem_vram_no_elastic, base_ckpt_bytes);
     }
+    const bool is_explicit_batch = in.requested_max_batch_slots > 0;
+    const int min_slots_for_ckpt2 =
+        (req_slots > 1) ? (is_explicit_batch ? req_slots : 2) : 1;
+    const std::size_t min_slots_vram =
+        min_slots_for_ckpt2 > 1
+            ? static_cast<std::size_t>(min_slots_for_ckpt2 - 1) * sp.slot_state_bytes
+            : std::size_t{0};
+    if (!is_explicit_batch && has_ckpt_caps && checkpointed && ckpt_slots == 1 && ckpt_cap >= 2 &&
+        rem_vram_no_elastic >= vram::sat_add(sp.checkpoint_bytes, min_slots_vram)) {
+        ckpt_slots = 2;
+        rem_vram = vram::sat_sub(rem_vram, sp.checkpoint_bytes);
+        rem_vram_no_elastic -= sp.checkpoint_bytes;
+    }
 
     constexpr int k_elastic_auto_base_slots = 8;
-    const bool is_explicit_batch = in.requested_max_batch_slots > 0;
     const std::size_t slot_vram_budget =
         is_explicit_batch ? rem_vram : std::max(rem_vram_no_elastic, rem_vram / 2);
 
@@ -319,17 +331,22 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
     }
 
     if (has_ckpt_caps && ckpt_slots < ckpt_cap) {
-        if (checkpointed && ckpt_slots < 2 && rem_vram >= sp.checkpoint_bytes) {
+        if (checkpointed && ckpt_slots < 2 && rem_vram_no_elastic >= sp.checkpoint_bytes) {
             ++ckpt_slots;
-            rem_vram_no_elastic = vram::sat_sub(rem_vram_no_elastic, sp.checkpoint_bytes);
+            rem_vram = vram::sat_sub(rem_vram, sp.checkpoint_bytes);
+            rem_vram_no_elastic -= sp.checkpoint_bytes;
         }
         if ((fitted_slots > 1 || (checkpointed && in.requested_checkpoint_slots)) &&
             ckpt_slots < ckpt_cap && rem_vram_no_elastic >= sp.checkpoint_bytes) {
             const std::size_t budget = in.requested_checkpoint_slots
                                            ? rem_vram_no_elastic
                                            : std::max(sp.checkpoint_bytes, rem_vram_no_elastic / 2);
-            ckpt_slots += static_cast<int>(
+            const int extra = static_cast<int>(
                 std::min<std::size_t>(ckpt_cap - ckpt_slots, budget / sp.checkpoint_bytes));
+            ckpt_slots += extra;
+            const std::size_t used = static_cast<std::size_t>(extra) * sp.checkpoint_bytes;
+            rem_vram = vram::sat_sub(rem_vram, used);
+            rem_vram_no_elastic = vram::sat_sub(rem_vram_no_elastic, used);
         }
     }
 

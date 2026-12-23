@@ -921,6 +921,166 @@ def test_kv_reuse_single_and_alternating() -> None:
             s.server_close()
 
 
+def test_strict_perf_spec_covers_decode_na_and_allow_fallback_note() -> None:
+    def run_check(gates: dict, allowed: set[str] | None = None) -> tuple[bool, list[str]]:
+        failures: list[str] = []
+        kwargs = {
+            "expect_mega_graph": False,
+            "expect_l2_persist": False,
+            "failures": failures,
+        }
+        if allowed is not None:
+            kwargs["allowed_fallback_notes"] = allowed
+        ok = csi._check_strict_perf({"perf_gates": gates}, **kwargs)
+        return ok, failures
+
+    ok, fails = run_check(
+        {"decode_graph": "N/A", "spec_graph": "ON(replays=12)", "fallback_notes": []}
+    )
+    assert ok and not fails, (ok, fails)
+
+    ok, fails = run_check(
+        {"decode_graph": "N/A", "spec_graph": "OFF(eager)", "fallback_notes": []}
+    )
+    assert not ok and any("decode_graph" in f for f in fails), (ok, fails)
+
+    ok, fails = run_check(
+        {"decode_graph": "N/A", "spec_graph": "N/A", "fallback_notes": []}
+    )
+    assert not ok and any("decode_graph" in f for f in fails), (ok, fails)
+
+    ok, fails = run_check(
+        {"decode_graph": "OFF(eager)", "spec_graph": "ON(replays=12)", "fallback_notes": []}
+    )
+    assert not ok and any("decode_graph" in f for f in fails), (ok, fails)
+
+    notes_allowed = {
+        "decode_graph": "ON(replays=4)",
+        "spec_graph": "ON(replays=8)",
+        "fallback_notes": [{"tag": "auto_embed_host", "count": 1}],
+    }
+    ok, fails = run_check(notes_allowed, allowed={"auto_embed_host"})
+    assert ok and not fails, (ok, fails)
+
+    notes_unlisted = {
+        "decode_graph": "ON(replays=4)",
+        "spec_graph": "ON(replays=8)",
+        "fallback_notes": [
+            {"tag": "auto_embed_host", "count": 1},
+            {"tag": "batch_graph_bypass", "count": 2},
+        ],
+    }
+    ok, fails = run_check(notes_unlisted, allowed={"auto_embed_host"})
+    assert not ok and any("batch_graph_bypass" in f for f in fails), (ok, fails)
+
+
+def test_symmetric_bf16_zero_nat_tie_when_lp_matches_batch() -> None:
+    def _row(tok: str, lp: float, alts: list[tuple[str, float]]) -> dict:
+        return {
+            "token": tok,
+            "logprob": lp,
+            "top_logprobs": [{"token": t, "logprob": v} for t, v in alts],
+        }
+
+    lp_payload = {
+        "text": "ok alpha tail",
+        "logprobs": [
+            _row("ok ", -0.01, [("ok ", -0.01), ("no ", -5.0)]),
+            _row("alpha", -0.50, [("alpha", -0.50), ("beta", -0.50)]),
+            _row(" tail", -0.01, [(" tail", -0.01), (" end", -5.0)]),
+        ],
+    }
+
+    failures: list[str] = []
+    ok, info = csi._check_batch_equal(
+        "slot0",
+        {"text": "ok beta tail", "finish_reason": "stop"},
+        {"text": "ok alpha tail", "finish_reason": "stop"},
+        strict_batch_exact=False,
+        max_logprob_gap=0.15,
+        fetch_solo_logprobs=lambda: lp_payload,
+        failures=failures,
+    )
+    assert ok and not failures and info is not None, (ok, failures, info)
+    assert info["gap_nats"] == 0.0, info
+
+    bad_lp = {
+        "text": "ok alpha tail",
+        "logprobs": [
+            _row("ok ", -0.01, [("ok ", -0.01), ("no ", -5.0)]),
+            _row("alpha", -0.50, [("alpha", -0.50), ("beta", -0.90)]),
+            _row(" tail", -0.01, [(" tail", -0.01), (" end", -5.0)]),
+        ],
+    }
+    failures_gap: list[str] = []
+    ok_gap, _ = csi._check_batch_equal(
+        "slot0",
+        {"text": "ok beta tail", "finish_reason": "stop"},
+        {"text": "ok alpha tail", "finish_reason": "stop"},
+        strict_batch_exact=False,
+        max_logprob_gap=0.15,
+        fetch_solo_logprobs=lambda: bad_lp,
+        failures=failures_gap,
+    )
+    assert not ok_gap and failures_gap, (ok_gap, failures_gap)
+
+    failures_out: list[str] = []
+    ok_out, _ = csi._check_batch_equal(
+        "slot0",
+        {"text": "ok gamma tail", "finish_reason": "stop"},
+        {"text": "ok alpha tail", "finish_reason": "stop"},
+        strict_batch_exact=False,
+        max_logprob_gap=0.15,
+        fetch_solo_logprobs=lambda: lp_payload,
+        failures=failures_out,
+    )
+    assert not ok_out and failures_out, (ok_out, failures_out)
+
+    failures_same: list[str] = []
+    ok_same, _ = csi._check_batch_equal(
+        "slot0",
+        {"text": "ok beta foo", "finish_reason": "stop"},
+        {"text": "ok beta bar", "finish_reason": "stop"},
+        strict_batch_exact=False,
+        max_logprob_gap=0.15,
+        fetch_solo_logprobs=lambda: lp_payload,
+        failures=failures_same,
+    )
+    assert not ok_same and failures_same, (ok_same, failures_same)
+
+
+def test_tekken_think_tag_logprob_tie_alignment() -> None:
+    def _row(tok: str, lp: float, alts: list[tuple[str, float]]) -> dict:
+        return {
+            "token": tok,
+            "logprob": lp,
+            "top_logprobs": [{"token": t, "logprob": v} for t, v in alts],
+        }
+
+    lp_payload = {
+        "text": "<think> decide</think>42",
+        "logprobs": [
+            _row("[THINK]", -0.001, [("[THINK]", -0.001), (" ", -7.0)]),
+            _row(" decide", -1.2131, [(" decide", -1.2131), (" think", -1.3381)]),
+            _row("[/THINK]", -0.001, [("[/THINK]", -0.001), (" ", -7.0)]),
+            _row("42", -0.001, [("42", -0.001), ("43", -7.0)]),
+        ],
+    }
+
+    failures: list[str] = []
+    ok, info = csi._check_batch_equal(
+        "slot_math",
+        {"text": "<think> decide</think>42", "finish_reason": "stop"},
+        {"text": "<think> think</think>42", "finish_reason": "stop"},
+        strict_batch_exact=False,
+        max_logprob_gap=0.15,
+        fetch_solo_logprobs=lambda: lp_payload,
+        failures=failures,
+    )
+    assert ok and not failures and info is not None, (ok, failures, info)
+    assert abs(info["gap_nats"] - 0.125) < 1e-4, info
+
+
 def main() -> int:
     test_clean_pass_and_save_compare_ref()
     test_repeat_determinism_failure()
@@ -934,7 +1094,10 @@ def main() -> int:
     test_adversarial_logprob_margin_edge_cases()
     test_vision_png_and_suite()
     test_kv_reuse_single_and_alternating()
-    print("PASS test_check_serve_identity (12/12)")
+    test_strict_perf_spec_covers_decode_na_and_allow_fallback_note()
+    test_symmetric_bf16_zero_nat_tie_when_lp_matches_batch()
+    test_tekken_think_tag_logprob_tie_alignment()
+    print("PASS test_check_serve_identity (15/15)")
     return 0
 
 

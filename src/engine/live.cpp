@@ -1,6 +1,7 @@
 #include "engine/live.h"
 
 #include "core/cuda_check.h"
+#include "core/dma_batch.h"
 #include "core/heap.h"
 #include "core/log.h"
 #include "core/math.h"
@@ -207,8 +208,7 @@ class LiveEngine final : public Engine {
                                       "embeddings placed on pinned host RAM by memory planner");
         }
         if (!plan.spill_mode_fallback_reason.empty()) {
-            perf::state().note_engine("spill_mode_gpu_fallback",
-                                      plan.spill_mode_fallback_reason.c_str());
+            log::info("spill_mode=gpu (" + plan.spill_mode_fallback_reason + ")");
         }
 
 #ifdef NDEBUG
@@ -410,6 +410,43 @@ class LiveEngine final : public Engine {
                 runtime_->warm_batch_graphs(warm_slot_buckets, warm_verify_buckets, vram_floor);
             }
         }
+        {
+            const int page_tokens = std::max(1, bspec.page_tokens);
+            const int max_warm_tokens =
+                bspec.mapped_kv_pages > 0
+                    ? std::min(runtime_->max_ctx_tokens(), bspec.mapped_kv_pages * page_tokens)
+                    : runtime_->max_ctx_tokens();
+            const int warm_tokens = std::min(32, max_warm_tokens);
+            if (warm_tokens > 0) {
+                std::vector<int32_t> warm_pages;
+                if (bspec.mapped_kv_pages > 0) {
+                    const int warm_page_count = math::ceil_div(warm_tokens, page_tokens);
+                    warm_pages.resize(static_cast<std::size_t>(warm_page_count));
+                    for (int p = 0; p < warm_page_count; ++p) {
+                        warm_pages[static_cast<std::size_t>(p)] = p;
+                    }
+                    runtime_->set_slot_pages(0, warm_pages);
+                }
+                const std::vector<int32_t> warm_toks(static_cast<std::size_t>(warm_tokens), 0);
+                {
+                    perf::RequestScope warm_scope(nullptr, false);
+                    (void)runtime_->prefill(
+                        models::PrefillRequest{
+                            .tokens = warm_toks,
+                            .start_pos = 0,
+                            .record_taps = false,
+                            .slot_id = 0,
+                            .page_ids = warm_pages,
+                            .total_seq_tokens = warm_tokens,
+                            .wants_logits = true,
+                        },
+                        nullptr);
+                }
+                runtime_->reset_slot(0);
+                if (bspec.mapped_kv_pages > 0) runtime_->set_slot_pages(0, {});
+                cuda::sync_setup(runtime_->stream());
+            }
+        }
         const weights::Policy& resolved_policy = runtime_->resolved_policy();
         gpu::Precision precision = resolved.profile.precision;
         if (!resolved_policy.w13_expert.empty()) precision.w13_expert = resolved_policy.w13_expert[0];
@@ -455,7 +492,14 @@ class LiveEngine final : public Engine {
         };
         host_ops.on_worker_stop = [this] { worker_perf_scope_.reset(); };
         host_ops.drain_stream = [this] {
+            if (aux_park_stream_.get() != nullptr) cuda::drain_teardown(aux_park_stream_.get());
+            park_read_pending_ = false;
             if (runtime_) cuda::drain_teardown(runtime_->stream());
+        };
+        host_ops.fence_park_reads = [this] {
+            if (!park_read_pending_ || !runtime_) return;
+            park_read_done_ev_.wait(runtime_->stream());
+            park_read_pending_ = false;
         };
         host_ops.query_vram_bytes = [dev = device_index_]() -> std::pair<std::size_t, std::size_t> {
             cuda::NothrowDeviceGuard dev_guard(dev);
@@ -468,7 +512,8 @@ class LiveEngine final : public Engine {
             return {f, t};
         };
         aux_park_stream_ = cuda::OwnedStream::create(true);
-        park_handoff_ev_ = cuda::Event::create(cudaEventDisableTiming);
+        park_src_ready_ev_ = cuda::Event::create(cudaEventDisableTiming);
+        park_read_done_ev_ = cuda::Event::create(cudaEventDisableTiming);
 
         auto ensure_park_bounce = [this](std::size_t need_bytes) -> std::size_t {
             const std::size_t cap_bytes = std::min(need_bytes, k_max_park_bounce_bytes);
@@ -494,23 +539,24 @@ class LiveEngine final : public Engine {
         };
 
         auto transfer_pages_d2h = [this, ensure_park_bounce, ensure_park_pinned_stage](
-                                      std::span<const int32_t> page_ids,
-                                      std::optional<models::SlotRef> state_slot,
-                                      std::size_t offset_bytes, std::size_t total_bytes,
-                                      std::byte* host_dst, bool host_is_pinned,
-                                      Stream stream) -> bool {
+                                      const cuda::PackPlan& plan, std::size_t offset_bytes,
+                                      std::size_t total_bytes, std::byte* host_dst,
+                                      bool host_is_pinned, Stream stream) -> bool {
             const std::size_t chunk_cap_bytes = ensure_park_bounce(total_bytes);
             if (chunk_cap_bytes == 0) return false;
             std::byte* const stage_ptr =
                 host_is_pinned ? nullptr : ensure_park_pinned_stage(chunk_cap_bytes);
-            park_handoff_ev_.record(runtime_->stream());
-            park_handoff_ev_.wait(stream);
+            park_src_ready_ev_.wait(stream);
+            cuda::SegmentCursor cursor(plan.segments);
+            cursor.seek(offset_bytes);
+            std::vector<cuda::DmaCopy> dma_ops;
+            dma_ops.reserve(std::min<std::size_t>(plan.segments.size(), 256u));
             for (std::size_t copied = 0; copied < total_bytes;) {
                 const std::size_t take_bytes = std::min(chunk_cap_bytes, total_bytes - copied);
-                const std::size_t wrote_bytes = runtime_->pack_pages(
-                    page_ids, state_slot, park_bounce_.data(), take_bytes, offset_bytes + copied,
-                    stream);
+                const std::size_t wrote_bytes =
+                    cursor.next_pack_ops(park_bounce_.data(), take_bytes, dma_ops);
                 if (wrote_bytes == 0) return false;
+                park_dma_.copy_async(dma_ops, stream);
                 if (host_is_pinned) {
                     CUDA_CHECK(cudaMemcpyAsync(host_dst + copied, park_bounce_.data(), wrote_bytes,
                                                cudaMemcpyDeviceToHost, stream));
@@ -534,30 +580,47 @@ class LiveEngine final : public Engine {
                                        std::optional<models::SlotRef> state_slot,
                                        std::vector<std::byte>& out_blob) -> bool {
             if (!runtime_) return false;
-            const std::size_t need_bytes = runtime_->pack_pages(page_ids, state_slot, nullptr, 0);
-            if (need_bytes == 0) return false;
-            out_blob.resize(need_bytes);
-            return transfer_pages_d2h(page_ids, state_slot, 0, need_bytes, out_blob.data(), false,
-                                      aux_park_stream_.get());
+            runtime_->prepare_page_transfer(runtime_->stream(), state_slot);
+            cuda::PackPlan plan;
+            if (!runtime_->describe_page_segments(page_ids, state_slot, plan) ||
+                plan.total_bytes == 0) {
+                return false;
+            }
+            out_blob.resize(plan.total_bytes);
+            park_src_ready_ev_.record(runtime_->stream());
+            const bool ok = transfer_pages_d2h(plan, 0, plan.total_bytes, out_blob.data(), false,
+                                               aux_park_stream_.get());
+            park_read_done_ev_.record(aux_park_stream_.get());
+            park_read_pending_ = true;
+            return ok;
         };
         host_ops.park_pages = [this, transfer_pages_d2h](
                                   const tier::Entry& entry, std::span<const int32_t> page_ids,
                                   std::optional<models::SlotRef> state_slot, uint64_t protected_id,
                                   uint64_t& out_store_id) -> bool {
             if (!store_ || !runtime_) return false;
-            const std::size_t need_bytes = runtime_->pack_pages(page_ids, state_slot, nullptr, 0);
-            if (need_bytes == 0) return false;
+            runtime_->prepare_page_transfer(runtime_->stream(), state_slot);
+            cuda::PackPlan plan;
+            if (!runtime_->describe_page_segments(page_ids, state_slot, plan) ||
+                plan.total_bytes == 0) {
+                return false;
+            }
+            park_src_ready_ev_.record(runtime_->stream());
+            bool aux_submitted = false;
             const auto id = store_->park_chunked(
-                entry, need_bytes,
+                entry, plan.total_bytes,
                 [&](std::size_t offset_bytes, std::size_t chunk_bytes, std::byte* host_dst,
                     bool host_is_pinned, Stream stream) {
-                    return transfer_pages_d2h(page_ids, state_slot, offset_bytes, chunk_bytes,
-                                              host_dst, host_is_pinned, stream);
+                    aux_submitted = true;
+                    return transfer_pages_d2h(plan, offset_bytes, chunk_bytes, host_dst,
+                                              host_is_pinned, stream);
                 },
                 aux_park_stream_.get(), protected_id);
+            if (aux_submitted) {
+                park_read_done_ev_.record(aux_park_stream_.get());
+                park_read_pending_ = true;
+            }
             if (!id.has_value()) return false;
-            park_handoff_ev_.record(aux_park_stream_.get());
-            park_handoff_ev_.wait(runtime_->stream());
             out_store_id = *id;
             return true;
         };
@@ -565,16 +628,28 @@ class LiveEngine final : public Engine {
                                      uint64_t store_id, std::span<const int32_t> page_ids,
                                      std::optional<models::SlotRef> state_slot) -> bool {
             if (!store_ || !runtime_) return false;
-            const std::size_t need_bytes = runtime_->pack_pages(page_ids, state_slot, nullptr, 0);
-            if (need_bytes == 0) return false;
+            runtime_->prepare_page_transfer(runtime_->stream(), state_slot);
+            cuda::PackPlan plan;
+            if (!runtime_->describe_page_segments(page_ids, state_slot, plan) ||
+                plan.total_bytes == 0) {
+                return false;
+            }
+            park_src_ready_ev_.record(runtime_->stream());
+            bool aux_submitted = false;
             const bool restored = store_->restore_chunked(
-                store_id, need_bytes,
+                store_id, plan.total_bytes,
                 [&](std::size_t offset_bytes, std::size_t chunk_bytes, const std::byte* host_src,
                     bool host_is_pinned, Stream stream) {
                     const std::size_t chunk_cap_bytes = ensure_park_bounce(chunk_bytes);
                     if (chunk_cap_bytes == 0) return false;
                     std::byte* const stage_ptr =
                         host_is_pinned ? nullptr : ensure_park_pinned_stage(chunk_cap_bytes);
+                    aux_submitted = true;
+                    park_src_ready_ev_.wait(stream);
+                    cuda::SegmentCursor cursor(plan.segments);
+                    cursor.seek(offset_bytes);
+                    std::vector<cuda::DmaCopy> dma_ops;
+                    dma_ops.reserve(std::min<std::size_t>(plan.segments.size(), 256u));
                     for (std::size_t copied = 0; copied < chunk_bytes;) {
                         const std::size_t take_bytes =
                             std::min(chunk_cap_bytes, chunk_bytes - copied);
@@ -589,17 +664,28 @@ class LiveEngine final : public Engine {
                             CUDA_CHECK(cudaMemcpyAsync(park_bounce_.data(), host_src + copied,
                                                        take_bytes, cudaMemcpyHostToDevice, stream));
                         }
-                        runtime_->unpack_pages(page_ids, state_slot, park_bounce_.data(),
-                                               take_bytes, offset_bytes + copied, stream);
+                        const std::size_t unpacked =
+                            cursor.next_unpack_ops(park_bounce_.data(), take_bytes, dma_ops);
+                        if (unpacked != take_bytes) return false;
+                        park_dma_.copy_async(dma_ops, stream);
                         if (!host_is_pinned) cuda::sync_setup(stream);
                         copied += take_bytes;
                     }
                     return true;
                 },
                 aux_park_stream_.get());
-            if (!restored) return false;
-            park_handoff_ev_.record(aux_park_stream_.get());
-            park_handoff_ev_.wait(runtime_->stream());
+            if (!restored) {
+                if (aux_submitted) {
+                    park_read_done_ev_.record(aux_park_stream_.get());
+                    park_read_done_ev_.wait(runtime_->stream());
+                    park_read_pending_ = false;
+                }
+                return false;
+            }
+            runtime_->finalize_page_unpack(aux_park_stream_.get(), state_slot);
+            park_read_done_ev_.record(aux_park_stream_.get());
+            park_read_done_ev_.wait(runtime_->stream());
+            park_read_pending_ = false;
             return true;
         };
 
@@ -659,6 +745,7 @@ class LiveEngine final : public Engine {
         st.kv_vmm_reserved_bytes = kv_mem.reserved_bytes;
         st.edit_kind = runtime_->edit_plan().kind;
         st.has_vision = runtime_->has_vision();
+        st.pruned_unembed_active = runtime_->pruned_unembed_active();
         st.batch_size_max = std::max(1, bspec.max_slots);
         st.active_loras.reserve(resolved.options.loras.size());
         for (const LoraAdapterSpec& lora : resolved.options.loras) {
@@ -724,6 +811,8 @@ class LiveEngine final : public Engine {
         }
         CUDA_CHECK(cudaSetDevice(device_index_));
         if (loop_) loop_->clear_caches();
+        if (aux_park_stream_.get() != nullptr) cuda::drain_teardown(aux_park_stream_.get());
+        park_read_pending_ = false;
         if (runtime_) cuda::drain_teardown(runtime_->stream());
         if (!runtime_ || !runtime_->sleep_to_ram(ram_floor_bytes)) {
             perf::state().note("ram_park_unsupported",
@@ -768,6 +857,8 @@ class LiveEngine final : public Engine {
         if (loop_) {
             loop_->clear_caches(mask);
         } else {
+            if (aux_park_stream_.get() != nullptr) cuda::drain_teardown(aux_park_stream_.get());
+            park_read_pending_ = false;
             if (runtime_) cuda::drain_teardown(runtime_->stream());
             if (tier::has_tier(mask, tier::TierMask::l1_vram)) {
                 if (runtime_) runtime_->clear_caches();
@@ -953,7 +1044,10 @@ class LiveEngine final : public Engine {
             cached_stats_.preemptions = ls.preemptions;
         }
         if (store_) cached_stats_.parking = store_->stats();
-        if (runtime_) cached_stats_.spill = runtime_->spill_stats();
+        if (runtime_) {
+            cached_stats_.spill = runtime_->spill_stats();
+            cached_stats_.pruned_unembed_active = runtime_->pruned_unembed_active();
+        }
     }
 
     void finalize_request_metrics(const perf::RequestScope& perf_scope, const GenerateStats& stats) {
@@ -999,7 +1093,10 @@ class LiveEngine final : public Engine {
     std::unique_ptr<draft::Drafter> drafter_;
     std::unique_ptr<tier::Store> store_;
     cuda::OwnedStream aux_park_stream_;
-    cuda::Event park_handoff_ev_;
+    cuda::Event park_src_ready_ev_;
+    cuda::Event park_read_done_ev_;
+    bool park_read_pending_ = false;
+    cuda::DmaBatch park_dma_;
     cuda::DeviceBuffer park_bounce_;
     cuda::PinnedHost park_pinned_stage_;
     bool park_pinned_stage_failed_ = false;

@@ -13,7 +13,7 @@ struct CUstream_st;
 
 namespace seppia {
 
-inline constexpr std::string_view k_version = "0.8.2";
+inline constexpr std::string_view k_version = "0.8.3";
 
 using Stream = CUstream_st*;
 

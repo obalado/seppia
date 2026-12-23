@@ -374,6 +374,7 @@ struct SpillStats {
     int crossover_tokens = 0;
     float miss_frac_ema = 0.0f;
     double measured_pcie_gbps = 0.0;
+    std::size_t off_gpu_expert_bytes = 0;
     int elastic_layers = 0;
     int spilled_layers = 0;
     int min_layer_live_slots = 0;
@@ -423,6 +424,7 @@ struct LiveStats {
     std::size_t drafter_workspace_bytes = 0;
     edit::Kind edit_kind = edit::Kind::none;
     bool has_vision = false;
+    bool pruned_unembed_active = false;
     int batch_size_current = 0;
     int batch_size_max = 1;
     uint64_t preemptions = 0;

@@ -10,6 +10,7 @@
 #include "core/os.h"
 #include "core/perf.h"
 #include "core/uploader.h"
+#include "core/vmm.h"
 #include "kernels/blas/blas.h"
 #include "kernels/common/s8tc_moe_layout.h"
 #include "kernels/dense/dense.h"
@@ -1848,7 +1849,7 @@ weights::DenseFormat resolve_dense_format(const RuntimeConfig& cfg) {
 constexpr std::size_t k_vmm_plane_min_bytes = std::size_t{2} << 20;
 
 std::size_t cache_layer(Weights& w, LayerWeights& lw, int experts, int lru_slots,
-                        int fetch_scratch_slots, Stream stream) {
+                        int fetch_scratch_slots, int floor_slots, bool is_elastic, Stream stream) {
     namespace cache = kernels::moe::cache;
     weights::Expert& ex = lw.moe.experts;
     const auto e = static_cast<std::size_t>(experts);
@@ -1879,10 +1880,10 @@ std::size_t cache_layer(Weights& w, LayerWeights& lw, int experts, int lru_slots
             mp.stride_bytes = stride;
             mp.fetch_scratch_slots = fetch_scratch_slots;
             mp.max_slots = lru_slots;
-            mp.heap.reserve(pool);
-            const std::size_t gran = mp.heap.granularity_bytes();
-            mp.chunk_bytes = gran;
-            mp.heap.grow(pool, gran);
+            const std::size_t floor_bytes =
+                static_cast<std::size_t>(fetch_scratch_slots + std::clamp(floor_slots, 0, lru_slots)) *
+                stride;
+            mp.chunk_bytes = cuda::grow_vmm_plane(mp.heap, pool, floor_bytes, is_elastic);
             dst[i] = mp.heap.base();
             vram += mp.heap.mapped_bytes();
             w.moe_cache.planes.push_back(std::move(mp));
@@ -1971,14 +1972,20 @@ void init_moe_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& mo
     int cached = 0;
     int min_lru_slots = 0;
     bool has_fetch_scratch = false;
+    const int decode_m = cfg.enable_spec ? 8 : 1;
+    const int min_live_floor =
+        std::min(std::max(1, experts - 1), std::max(1, decode_m * std::max(1, k_top_k)));
     w.moe_cache.planes.reserve(w.layers.size() * 2u);
     w.moe_cache.tables.reserve(w.layers.size());
     for (LayerWeights& lw : w.layers) {
         const gpu::LayerExpertPlan lp = layer_expert_plan_for(cfg.memory_plan, lw.idx, experts);
         if (!is_layer_host_backed(lp, experts)) continue;
         if (lp.primary_vram_slots <= 0 && lp.fetch_scratch_slots <= 0) continue;
+        const int layer_floor_slots =
+            lp.fetch_scratch_slots > 0 ? 0 : std::min(lp.primary_vram_slots, min_live_floor);
         const std::size_t b =
-            cache_layer(w, lw, experts, lp.primary_vram_slots, lp.fetch_scratch_slots, stream);
+            cache_layer(w, lw, experts, lp.primary_vram_slots, lp.fetch_scratch_slots,
+                        layer_floor_slots, cfg.kv_grow, stream);
         if (b == 0) {
             perf::state().note("moe_cache", "qwen35: unsupported expert layout stays zero-copy");
             continue;
@@ -1990,9 +1997,6 @@ void init_moe_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& mo
     }
     cuda::sync_setup(stream);
     if (cached == 0) return;
-    const int decode_m = cfg.enable_spec ? 8 : 1;
-    const int min_live_floor =
-        std::min(std::max(1, experts - 1), std::max(1, decode_m * std::max(1, k_top_k)));
     w.moe_cache.max_slots = min_lru_slots;
     w.moe_cache.live_slots = min_lru_slots;
     w.moe_cache.floor_slots = has_fetch_scratch ? 0 : std::min(min_lru_slots, min_live_floor);
@@ -2160,6 +2164,9 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                            .allow_s8tc = allow_head_s8tc,
                            .allow_fp8_repack = false,
                            .allow_nvfp4_swizzle = false});
+    if (w->lm_head.format == weights::DenseFormat::nvfp4) {
+        w->lm_head.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
+    }
 
     w->layers.resize(static_cast<std::size_t>(model.num_layers));
     w->resolved_policy.wproj.resize(static_cast<std::size_t>(model.num_layers), dense_fmt);
@@ -2406,12 +2413,21 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             lw.moe.router_w = ld.bf16_matrix(mp + "gate.weight", experts, hidden);
             lw.moe.experts = ld.experts_for_layer(il, experts, moe_inter, hidden, {}, host_pool,
                                                   &w13_host, &w2_host);
-            lw.moe.shared_gate = ld.dense(mp + "shared_expert.gate_proj.weight", sh_inter, hidden,
-                                          {.repack_nvfp4_to_fp8 = repack_shared_nvfp4});
-            lw.moe.shared_up = ld.dense(mp + "shared_expert.up_proj.weight", sh_inter, hidden,
-                                        {.repack_nvfp4_to_fp8 = repack_shared_nvfp4});
-            lw.moe.shared_down = ld.dense(mp + "shared_expert.down_proj.weight", hidden, sh_inter,
-                                          {.repack_nvfp4_to_fp8 = repack_shared_nvfp4});
+            auto load_shared_proj = [&](const std::string& name, int rows, int cols) {
+                weights::Dense proj = ld.dense(
+                    name, rows, cols,
+                    {.repack_nvfp4_to_fp8 = repack_shared_nvfp4, .allow_nvfp4_swizzle = false});
+                if (proj.format == weights::DenseFormat::nvfp4) {
+                    proj.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
+                }
+                return proj;
+            };
+            lw.moe.shared_gate =
+                load_shared_proj(mp + "shared_expert.gate_proj.weight", sh_inter, hidden);
+            lw.moe.shared_up =
+                load_shared_proj(mp + "shared_expert.up_proj.weight", sh_inter, hidden);
+            lw.moe.shared_down =
+                load_shared_proj(mp + "shared_expert.down_proj.weight", hidden, sh_inter);
             lw.moe.shared_gate_inp = ld.dense(mp + "shared_expert_gate.weight", 1, hidden,
                                               {.force_fmt = weights::DenseFormat::bf16});
         }

@@ -41,6 +41,10 @@ if(MSVC)
   add_compile_definitions(_CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
 endif()
 
+if(MSVC AND NOT DEFINED CMAKE_MSVC_DEBUG_INFORMATION_FORMAT)
+  set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "$<$<CONFIG:Debug,RelWithDebInfo>:Embedded>")
+endif()
+
 find_package(Threads REQUIRED)
 add_subdirectory(third_party)
 
@@ -485,6 +489,7 @@ if(SEPPIA_ENABLE_CUDA)
 
   seppia_static_library(seppia_kernels_common
     src/kernels/common/l2.cu
+    src/kernels/common/nvfp4_quant_120a.cu
   )
   target_link_libraries(seppia_kernels_common PUBLIC seppia_core_cuda)
 
@@ -978,6 +983,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu core_url tests/cpu/core/url.cpp seppia_serve seppia_models_common_host httplib::httplib nlohmann_json::nlohmann_json)
   seppia_add_test(cpu weights_policy tests/cpu/weights/policy.cpp seppia_weights)
   seppia_add_test(cpu gpu_profile tests/cpu/gpu/profile.cpp seppia_gpu_host)
+  seppia_add_test(cpu gpu_host_kv_budget_matrix tests/cpu/gpu/host_kv_budget_matrix.cpp seppia_gpu_host nlohmann_json::nlohmann_json)
   seppia_add_test(cpu gpu_memory_plan tests/cpu/gpu/memory_plan.cpp seppia_gpu_host seppia_engine_host seppia_models_common_host seppia_models_registry_host seppia_model_qwen4_host seppia_model_qwen35_host seppia_model_nemochonk_host seppia_model_deepseek_host seppia_model_inkling2_host seppia_text nlohmann_json::nlohmann_json)
   target_sources(test_gpu_memory_plan PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/args.cpp" "${PROJECT_SOURCE_DIR}/src/cli/plan_core.cpp")
   if(SEPPIA_ENABLE_CUDA)
@@ -1187,6 +1193,7 @@ if(SEPPIA_BUILD_TESTS)
     grammar_async_spec_tsan
     models_kv_pool
     fastpath_contracts
+    gpu_host_kv_budget_matrix
     text_tokenizer
     text_tekken
     PROPERTIES LABELS "cpu;mt"

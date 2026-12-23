@@ -646,6 +646,7 @@ class Inkling2Runtime final : public ModelRuntime {
     int max_ctx_tokens() const noexcept override { return cfg_.max_ctx_tokens; }
     kv::Format kv_format() const noexcept override { return state_->kv_format; }
     bool has_vision() const noexcept override { return vision_ != nullptr; }
+    bool pruned_unembed_active() const noexcept override { return pruned_unembed_.ready; }
     image::GridSpec vision_grid() const noexcept override { return image::GridSpec{.tile_px = 40}; }
     bool has_drafter() const noexcept override { return drafter_ != nullptr; }
     bool has_width(int m) const noexcept override;
@@ -672,6 +673,9 @@ class Inkling2Runtime final : public ModelRuntime {
                                         const uint32_t* bitmask_host = nullptr,
                                         int bitmask_stride_words = 0) override;
     BatchResult step_batch(const BatchRequest& req) override;
+    bool describe_page_segments(std::span<const int32_t> page_ids,
+                                std::optional<SlotRef> state_slot,
+                                cuda::PackPlan& plan) const override;
     std::size_t pack_pages(std::span<const int32_t> page_ids, std::optional<SlotRef> state_slot,
                            void* dst_dev, std::size_t dst_cap_bytes,
                            std::size_t byte_offset = 0, Stream aux_stream = nullptr) override;

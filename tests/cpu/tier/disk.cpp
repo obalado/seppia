@@ -130,10 +130,12 @@ void test_lru_eviction_and_supersede() {
     SEPPIA_TEST_CHECK(!disk::put(*store, make_entry({99, 100}), oversized).has_value());
     SEPPIA_TEST_EQ(store->stats().disk->slots_used, 2);
 
+    SEPPIA_TEST_CHECK(disk::get(*store, *id1, read_buf));
     const auto b1_ext = make_blob(250, 11);
     const auto id1_ext = disk::put(*store, make_entry({1, 2, 3, 4, 5}), b1_ext);
     SEPPIA_TEST_CHECK(id1_ext.has_value());
-    SEPPIA_TEST_CHECK(store->meta(*id1) == nullptr);
+    SEPPIA_TEST_CHECK(store->meta(*id1) != nullptr);
+    SEPPIA_TEST_CHECK(store->meta(*id3) == nullptr);
     SEPPIA_TEST_CHECK(store->meta(*id1_ext) != nullptr);
     SEPPIA_TEST_EQ(store->stats().disk->used_bytes, std::size_t{450});
     SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{2});
@@ -411,7 +413,7 @@ void test_unremovable_snapshot_does_not_hide_shorter_prefix() {
 void test_layout_v3_metadata_and_corruption() {
     seppia::test::TempDir tmp("tier_disk_v3");
     Fingerprint fp{};
-    SEPPIA_TEST_EQ(fp.layout_version, uint32_t{4});
+    SEPPIA_TEST_EQ(fp.layout_version, uint32_t{5});
     fp.model_hash = 0x1122334455667788ULL;
     fp.policy_hash = 0x2233445566778899ULL;
     fp.kv_format = kv::Format::seal2;
@@ -974,6 +976,46 @@ void test_seam4_enospc_atomic_direct_and_buffered_and_tsan() {
     }
 }
 
+void test_layout_v5_rejects_stale_v4_and_preserves_shallow_prefix() {
+    test::TempDir tmp("tier_disk_v5_and_prefix");
+    const Fingerprint fp_default{};
+    SEPPIA_TEST_EQ(fp_default.layout_version, uint32_t{5});
+
+    Fingerprint fp_v4 = fp_default;
+    fp_v4.model_hash = 0x55AA112233445566ULL;
+    fp_v4.policy_hash = 0x665544332211AA55ULL;
+    fp_v4.layout_version = 4;
+
+    const auto blob_a = make_blob(256, 31);
+    {
+        auto old_store = disk::open(tmp.path(), 4096, fp_v4);
+        SEPPIA_TEST_CHECK(disk::put(*old_store, make_entry({1, 2, 3, 4}), blob_a).has_value());
+    }
+
+    Fingerprint fp_v5 = fp_v4;
+    fp_v5.layout_version = fp_default.layout_version;
+    {
+        auto new_store = disk::open(tmp.path(), 4096, fp_v5);
+        SEPPIA_TEST_EQ(new_store->stats().disk->slots_used, 0);
+
+        const auto id_short = disk::put(*new_store, make_entry({10, 20, 30}), make_blob(200, 1));
+        SEPPIA_TEST_CHECK(id_short.has_value());
+        const auto id_long =
+            disk::put(*new_store, make_entry({10, 20, 30, 40, 50}), make_blob(200, 2));
+        SEPPIA_TEST_CHECK(id_long.has_value());
+        SEPPIA_TEST_CHECK(new_store->meta(*id_short) != nullptr);
+        SEPPIA_TEST_CHECK(new_store->meta(*id_long) != nullptr);
+        SEPPIA_TEST_EQ(new_store->stats().disk->slots_used, 2);
+
+        const auto id_exact = disk::put(*new_store, make_entry({10, 20, 30}), make_blob(200, 3));
+        SEPPIA_TEST_CHECK(id_exact.has_value());
+        SEPPIA_TEST_CHECK(new_store->meta(*id_short) == nullptr);
+        SEPPIA_TEST_CHECK(new_store->meta(*id_exact) != nullptr);
+        SEPPIA_TEST_CHECK(new_store->meta(*id_long) != nullptr);
+        SEPPIA_TEST_EQ(new_store->stats().disk->slots_used, 2);
+    }
+}
+
 }
 
 int main() {
@@ -996,5 +1038,6 @@ int main() {
         test_single_byte_payload_corruption_rejected();
         test_meta_checksum_and_stale_v4_self_heal();
         test_seam4_enospc_atomic_direct_and_buffered_and_tsan();
+        test_layout_v5_rejects_stale_v4_and_preserves_shallow_prefix();
     });
 }

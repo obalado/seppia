@@ -970,6 +970,66 @@ void test_prefill_span_plan_and_contiguous_runs() {
     SEPPIA_TEST_EQ(borrow_no_vmm.chunks_per_span, 4);
 }
 
+void test_spilled_prefill_pcie_ladder_and_span_borrow_table() {
+    SpillStats st{};
+    SEPPIA_TEST_EQ(st.off_gpu_expert_bytes, std::size_t{0});
+    SEPPIA_TEST_EQ(compute_spilled_prefill_split_tokens(0, 25.0), 0);
+
+    constexpr std::size_t k_gib = std::size_t{1} << 30;
+    const int s_2g = compute_spilled_prefill_split_tokens(2u * k_gib, 25.0);
+    const int s_6g = compute_spilled_prefill_split_tokens(6u * k_gib, 25.0);
+    const int s_14g = compute_spilled_prefill_split_tokens(14u * k_gib, 25.0);
+    const int s_26g = compute_spilled_prefill_split_tokens(26u * k_gib, 25.0);
+    const int s_36g_gen3 = compute_spilled_prefill_split_tokens(36u * k_gib, 12.0);
+    SEPPIA_TEST_EQ(s_2g, 4096);
+    SEPPIA_TEST_CHECK(s_6g >= s_2g && s_14g >= s_6g && s_26g >= s_14g && s_36g_gen3 >= s_26g);
+    SEPPIA_TEST_CHECK(s_26g >= 32768);
+    SEPPIA_TEST_EQ(s_36g_gen3, 65536);
+
+    const int fast_pcie = compute_spilled_prefill_split_tokens(20u * k_gib, 50.0);
+    const int slow_pcie = compute_spilled_prefill_split_tokens(20u * k_gib, 12.0);
+    SEPPIA_TEST_CHECK(slow_pcie >= fast_pcie);
+
+    for (double bad_bw : {0.0, -5.0, std::numeric_limits<double>::quiet_NaN(),
+                          std::numeric_limits<double>::infinity()}) {
+        const int fallback = compute_spilled_prefill_split_tokens(16u * k_gib, bad_bw);
+        SEPPIA_TEST_CHECK(fallback >= 4096 && fallback <= 65536);
+    }
+
+    struct BudgetRow {
+        std::size_t vram_gib;
+        std::size_t mapped_gib;
+        std::size_t lendable_gib;
+        std::size_t off_gpu_gib;
+        std::size_t expected_divisor;
+    };
+    constexpr std::array<BudgetRow, 6> k_rows = {{
+        {8u, 4u, 3u, 40u, 4u},
+        {16u, 10u, 8u, 34u, 4u},
+        {24u, 16u, 12u, 28u, 4u},
+        {24u, 16u, 12u, 16u, 8u},
+        {32u, 24u, 20u, 20u, 8u},
+        {32u, 24u, 20u, 28u, 4u},
+    }};
+    for (const BudgetRow& r : k_rows) {
+        const std::size_t cap = prefill_span_borrow_cap_bytes(
+            r.lendable_gib * k_gib, r.mapped_gib * k_gib, r.off_gpu_gib * k_gib);
+        SEPPIA_TEST_EQ(cap, (r.lendable_gib * k_gib) / r.expected_divisor);
+        SEPPIA_TEST_CHECK(cap <= r.lendable_gib * k_gib);
+    }
+    SEPPIA_TEST_EQ(prefill_span_borrow_cap_bytes(0, 16u * k_gib, 28u * k_gib), std::size_t{0});
+    SEPPIA_TEST_EQ(prefill_span_borrow_cap_bytes(1u, 16u * k_gib, 28u * k_gib), std::size_t{0});
+    SEPPIA_TEST_EQ(prefill_span_borrow_cap_bytes(8u, 100u, 100u), std::size_t{1});
+    SEPPIA_TEST_EQ(prefill_span_borrow_cap_bytes(8u, 100u, 101u), std::size_t{2});
+    const std::size_t max_sz = std::numeric_limits<std::size_t>::max();
+    const std::size_t cap_max_off = prefill_span_borrow_cap_bytes(max_sz, 16u * k_gib, max_sz);
+    SEPPIA_TEST_EQ(cap_max_off, max_sz / 4u);
+    SEPPIA_TEST_CHECK(cap_max_off <= max_sz);
+    const std::size_t cap_max_eq = prefill_span_borrow_cap_bytes(max_sz, max_sz, max_sz);
+    SEPPIA_TEST_EQ(cap_max_eq, max_sz / 8u);
+    SEPPIA_TEST_CHECK(cap_max_eq <= max_sz);
+}
+
 void test_crossover_pcie_noise_and_outlier_matrix() {
     const std::size_t slab = static_cast<std::size_t>(3) * 2048u * 512u * 17u / 32u;
 
@@ -1049,5 +1109,6 @@ int main() {
         test_expert_pool_end_to_end_and_quarter_tail();
         test_expert_pool_worker_exception_and_tsan_stress();
         test_prefill_span_plan_and_contiguous_runs();
+        test_spilled_prefill_pcie_ladder_and_span_borrow_table();
     });
 }

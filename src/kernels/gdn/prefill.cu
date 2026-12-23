@@ -71,11 +71,6 @@ __device__ __forceinline__ void mbarrier_init(uint64_t* bar, uint32_t arrive_cou
     asm volatile("mbarrier.init.shared.b64 [%0], %1;" :: "r"(addr), "r"(arrive_count) : "memory");
 }
 
-__device__ __forceinline__ void mbarrier_arrive_cp_async(uint64_t* bar) {
-    const uint32_t addr = smem_addr(bar);
-    asm volatile("cp.async.mbarrier.arrive.shared.b64 [%0];" :: "r"(addr) : "memory");
-}
-
 __device__ __forceinline__ void mbarrier_arrive_cp_async_noinc(uint64_t* bar) {
     const uint32_t addr = smem_addr(bar);
     asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];" :: "r"(addr) : "memory");
@@ -412,7 +407,12 @@ gdn_prepare_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __r
                 dst.exp_cg[lane] = expf(cg);
                 dst.exp_dec[lane] = lane < valid ? expf(g_end - cg) : 0.0f;
             }
-            if (lane == 0) dst.chunk_decay = expf(g_end);
+            if (lane == 0) {
+                dst.chunk_decay = expf(g_end);
+                dst.pad[0] = 0.0f;
+                dst.pad[1] = 0.0f;
+                dst.pad[2] = 0.0f;
+            }
 
             float tv[k_chunk16];
             tv[0] = (lane == 0) ? 1.0f : 0.0f;
@@ -562,7 +562,8 @@ gdn_chunk_kernel(const ChunkQk16* __restrict__ qk_buf, const __nv_bfloat16* __re
             if (v_aligned16) {
                 mbarrier_arrive_cp_async_noinc(&smem.full[st]);
             } else {
-                mbarrier_arrive_cp_async(&smem.full[st]);
+                cp_async_commit();
+                cp_async_wait<0>();
                 __syncwarp();
                 mbarrier_arrive(&smem.full[st]);
             }
