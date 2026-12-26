@@ -157,6 +157,27 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
     Stream s = stream_.get();
     cuda::L2SuspendScope l2_suspend(s);
     flush_pending_gdp_if_needed(s);
+    auto make_reclaim_targets = [&](bool allow_moe_lend, bool allow_release_scratch) {
+        ReclaimTargets targets{};
+        targets.stream = s;
+        targets.vram_floor_bytes = cfg_.inference_vram_floor_bytes();
+        targets.mode =
+            cfg_.has_user_vram_limit ? ReclaimMode::strict_floor : ReclaimMode::advisory;
+        targets.reservoir = &kv_.reservoir;
+        if (allow_release_scratch) {
+            targets.scratch_arenas = {&state_->prefill_scratch, &state_->prefill_io_arena,
+                                      &state_->prefill_taps_arena, nullptr};
+        }
+        if (allow_moe_lend) {
+            targets.moe_cache = &weights_->moe_cache;
+            targets.spill_moe = weights_->spill_moe.get();
+            targets.pending_spill_settle_rows = &state_->pending_spill_settle_rows;
+        }
+        targets.model = this;
+        targets.drafter = drafter_;
+        return targets;
+    };
+
     VramLoan vis_loan;
     std::vector<PromptImage> active_imgs;
     std::vector<vision::EncodedImage> enc_imgs;
@@ -168,20 +189,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
         SEPPIA_CHECK(vision_ != nullptr,
                      "nemochonk::prefill: image supplied but vision encoder is not loaded");
         const std::size_t vis_need = vision_encode_scratch_bytes(active_imgs);
-        ReclaimTargets targets{};
-        targets.stream = s;
-        targets.vram_floor_bytes = cfg_.inference_vram_floor_bytes();
-        targets.mode =
-            cfg_.has_user_vram_limit ? ReclaimMode::strict_floor : ReclaimMode::advisory;
-        targets.reservoir = &kv_.reservoir;
-        targets.scratch_arenas = {&state_->prefill_scratch, &state_->prefill_io_arena,
-                                  &state_->prefill_taps_arena, nullptr};
-        targets.moe_cache = &weights_->moe_cache;
-        targets.spill_moe = weights_->spill_moe.get();
-        targets.pending_spill_settle_rows = &state_->pending_spill_settle_rows;
-        targets.model = this;
-        targets.drafter = drafter_;
-        vis_loan = reclaim_vram(targets, vis_need);
+        vis_loan = reclaim_vram(make_reclaim_targets(true, true), vis_need);
         if (state_->prefill_io_arena.capacity_bytes() == 0) {
             release_prefill_scratch(*state_);
         }
@@ -261,13 +269,23 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
                 ? (static_cast<std::size_t>(num_taps_) * static_cast<std::size_t>(model_.hidden) *
                    sizeof(uint16_t))
                 : 0u;
-        const std::size_t moe_span_bytes_per_tok = moe_span_bytes_per_token(weights_->arch, model_);
-        const std::size_t state_bytes_per_tok =
-            stream_bytes_per_tok + taps_bytes_per_tok + moe_span_bytes_per_tok;
+        const std::size_t base_moe_span_bytes_per_tok =
+            moe_span_bytes_per_token(weights_->arch, model_);
 
+        bool pre_reclaimed = false;
         int est_chunk = std::min(n_tok, staged_chunk_cap);
         while (true) {
+            const std::size_t state_bytes_per_tok =
+                stream_bytes_per_tok + taps_bytes_per_tok +
+                (n_tok > est_chunk ? base_moe_span_bytes_per_tok : std::size_t{0});
             const std::size_t need_extra = prefill_arena_reclaim_bytes(prefill_demand(est_chunk));
+            if (!pre_reclaimed && need_extra > 0) {
+                const VramLoan pre_reclaim_loan =
+                    reclaim_vram(make_reclaim_targets(false, false), need_extra);
+                SEPPIA_CHECK(!pre_reclaim_loan.is_armed(),
+                             "nemochonk::prefill: unexpected MoE loan before start_prefill");
+                pre_reclaimed = true;
+            }
             spill_guard = weights_->spill_moe->start_prefill(n_tok, need_extra, s, est_chunk,
                                                              state_bytes_per_tok);
             if (spill_guard.is_staged() || est_chunk <= 512 ||
@@ -535,7 +553,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
                     }
                     const LayerWeights& lw = weights_->layers[static_cast<std::size_t>(b)];
                     if (use_wave_outer_moe_bufs && num_chunks >= 2 && lw.ffn == FfnKind::moe &&
-                        lw.moe.spill_index >= 0) {
+                        lw.moe.spill_index >= 0 && lw.moe.expert_lora.empty()) {
                         const weights::PrefillMissStage spill_stage =
                             spill_guard.stage_layer(lw.moe.spill_index, s);
                         if (spill_stage.wave_count > 1 && spill_stage.prepare_wave != nullptr) {

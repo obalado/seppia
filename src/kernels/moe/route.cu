@@ -767,6 +767,8 @@ void combine_masked_add_f32(const uint16_t* down_bf16, const float* wts, const i
     if (tokens == 0) return;
     SEPPIA_CHECK(shape.hidden > 0 && shape.top_k > 0 && shape.experts > 0,
                  "moe::combine_masked_add_f32: invalid shape");
+    SEPPIA_CHECK(slot_begin >= 0 && slot_end >= slot_begin,
+                 "moe::combine_masked_add_f32: invalid slot range");
     SEPPIA_CHECK(down_bf16 != nullptr && wts != nullptr && idx != nullptr && slot_map != nullptr &&
                      out_f32 != nullptr,
                  "moe::combine_masked_add_f32: null pointer");

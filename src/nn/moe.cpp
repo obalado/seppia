@@ -919,23 +919,25 @@ void MoE::prefill_staged_wave_chunk(Ctx& c, Tensor<const Bf16> x,
                                     const kernels::moe::Workspace& ws,
                                     const weights::PrefillMissStage& stage) const {
     const int tokens = x.rows;
-    if (tokens <= 0) return;
+    SEPPIA_CHECK(tokens >= 0, "MoE::prefill_staged_wave_chunk: negative tokens");
+    if (tokens == 0) return;
     SEPPIA_CHECK(idx_dev != nullptr && wts_dev != nullptr && out_f32 != nullptr &&
                      slot_map_dev != nullptr && stage.slot_table_dev != nullptr &&
                      stage.miss_slot_map_dev != nullptr,
                  "MoE::prefill_staged_wave_chunk: null pointer");
+    SEPPIA_CHECK(lora == nullptr || (!lora->has_up() && !lora->has_down()),
+                 "MoE::prefill_staged_wave_chunk: expert LoRA is not supported on staged wave "
+                 "chunks");
     const gpu::Facts& f = detail::resolve_facts(facts);
     const gpu::Paths& p = detail::resolve_paths(paths);
     const kernels::moe::LaunchConfig pol = moe_launch_config(f, p);
-    const bool has_lora_up = (lora != nullptr && lora->has_up());
-    const bool has_lora_down = (lora != nullptr && lora->has_down());
     const bool use_mxfp4_w4a8 =
-        !has_lora_up && !has_lora_down && experts.w13_factor == nullptr &&
-        experts.w2_factor == nullptr && experts.w13_format == weights::QuantFormat::mxfp4 &&
-        experts.w2_format == weights::QuantFormat::mxfp4 &&
-        kernels::moe::wgemm_mxfp4_w4a8_supported(experts.w13_format, experts.gate_up, true, pol,
-                                                 shape) &&
-        kernels::moe::wgemm_mxfp4_w4a8_supported(experts.w2_format,
+        wave_experts.w13_factor == nullptr && wave_experts.w2_factor == nullptr &&
+        wave_experts.w13_format == weights::QuantFormat::mxfp4 &&
+        wave_experts.w2_format == weights::QuantFormat::mxfp4 &&
+        kernels::moe::wgemm_mxfp4_w4a8_supported(wave_experts.w13_format, wave_experts.gate_up,
+                                                 true, pol, shape) &&
+        kernels::moe::wgemm_mxfp4_w4a8_supported(wave_experts.w2_format,
                                                  weights::GateUpLayout::nongated, false, pol,
                                                  shape);
 
