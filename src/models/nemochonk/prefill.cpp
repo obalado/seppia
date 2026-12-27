@@ -286,8 +286,9 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
                 (n_tok > est_chunk ? base_moe_span_bytes_per_tok : std::size_t{0});
             const std::size_t need_extra = prefill_arena_reclaim_bytes(prefill_demand(est_chunk));
             if (!pre_reclaimed && need_extra > 0) {
-                const VramLoan pre_reclaim_loan =
-                    reclaim_vram(make_reclaim_targets(false, false), need_extra);
+                ReclaimTargets pre_targets = make_reclaim_targets(false, false);
+                pre_targets.mode = ReclaimMode::advisory;
+                const VramLoan pre_reclaim_loan = reclaim_vram(pre_targets, need_extra);
                 SEPPIA_CHECK(!pre_reclaim_loan.is_armed(),
                              "nemochonk::prefill: unexpected MoE loan before start_prefill");
                 pre_reclaimed = true;
