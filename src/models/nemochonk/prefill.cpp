@@ -11,6 +11,7 @@
 #include "cuda/l2_window.h"
 #include "core/math.h"
 #include "kernels/dense/dense.h"
+#include "kernels/norm/norm.h"
 #include "models/common/reclaim.h"
 #include "weights/layout.h"
 #include "models/nemochonk/kernels.h"
@@ -21,6 +22,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace seppia::models::nemochonk {
@@ -65,16 +67,20 @@ struct PassMoeLayout {
 
 PassMoeLayout layout_pass_moe(int span_tokens, int moe_latent_dim, int top_k) {
     Bump pb;
-    PassMoeLayout l{};
-    const auto tok = checked::narrow<std::size_t>(span_tokens);
-    const auto lat = checked::narrow<std::size_t>(moe_latent_dim);
-    const auto tk = checked::narrow<std::size_t>(top_k);
-    l.x_lat_off = model::bump_offset(pb, checked::mul(checked::mul(tok, lat), sizeof(uint16_t)));
-    l.lat_out_off = model::bump_offset(pb, checked::mul(checked::mul(tok, lat), sizeof(float)));
-    l.idx_off = model::bump_offset(pb, checked::mul(checked::mul(tok, tk), sizeof(int32_t)));
-    l.wts_off = model::bump_offset(pb, checked::mul(checked::mul(tok, tk), sizeof(float)));
-    l.total_bytes = pb.offset;
-    return l;
+    PassMoeLayout layout{};
+    const auto token_count = checked::narrow<std::size_t>(span_tokens);
+    const auto latent_dim = checked::narrow<std::size_t>(moe_latent_dim);
+    const auto k_count = checked::narrow<std::size_t>(top_k);
+    layout.x_lat_off =
+        weights::bump_offset(pb, checked::mul(checked::mul(token_count, latent_dim), sizeof(uint16_t)));
+    layout.lat_out_off =
+        weights::bump_offset(pb, checked::mul(checked::mul(token_count, latent_dim), sizeof(float)));
+    layout.idx_off =
+        weights::bump_offset(pb, checked::mul(checked::mul(token_count, k_count), sizeof(int32_t)));
+    layout.wts_off =
+        weights::bump_offset(pb, checked::mul(checked::mul(token_count, k_count), sizeof(float)));
+    layout.total_bytes = pb.offset;
+    return layout;
 }
 
 std::size_t moe_span_bytes_per_token(const ArchConfig& arch, const ModelConfig& model) noexcept {
@@ -499,14 +505,14 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
             int32_t* pass_idx = nullptr;
             float* pass_wts = nullptr;
             if (use_wave_outer_moe_bufs) {
-                const PassMoeLayout ml = layout_pass_moe(
+                const PassMoeLayout moe_layout = layout_pass_moe(
                     span_plan.span_tokens, weights_->arch.moe_latent_dim, model_.top_k);
-                pass_moe_arena.resize(ml.total_bytes, s);
-                auto* mbase = static_cast<std::byte*>(pass_moe_arena.data());
-                pass_x_lat = reinterpret_cast<__nv_bfloat16*>(mbase + ml.x_lat_off);
-                pass_lat_out_f32 = reinterpret_cast<float*>(mbase + ml.lat_out_off);
-                pass_idx = reinterpret_cast<int32_t*>(mbase + ml.idx_off);
-                pass_wts = reinterpret_cast<float*>(mbase + ml.wts_off);
+                pass_moe_arena.resize(moe_layout.total_bytes, s);
+                auto* moe_base = static_cast<std::byte*>(pass_moe_arena.data());
+                pass_x_lat = reinterpret_cast<__nv_bfloat16*>(moe_base + moe_layout.x_lat_off);
+                pass_lat_out_f32 = reinterpret_cast<float*>(moe_base + moe_layout.lat_out_off);
+                pass_idx = reinterpret_cast<int32_t*>(moe_base + moe_layout.idx_off);
+                pass_wts = reinterpret_cast<float*>(moe_base + moe_layout.wts_off);
             }
             struct DrainBeforeArenaRelease {
                 Stream stream = nullptr;
@@ -556,42 +562,141 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
                         lw.moe.spill_index >= 0 && lw.moe.expert_lora.empty()) {
                         const weights::PrefillMissStage spill_stage =
                             spill_guard.stage_layer(lw.moe.spill_index, s);
-                        if (spill_stage.wave_count > 1 && spill_stage.prepare_wave != nullptr) {
+                        if (spill_stage.wave_count > 1 && spill_stage.waves != nullptr) {
+                            const ArchConfig& arch = weights_->arch;
                             const auto lat_dim = static_cast<std::size_t>(arch.moe_latent_dim);
                             const auto top_k = static_cast<std::size_t>(model_.top_k);
-                            for (int ci = 0; ci < num_chunks; ++ci) {
-                                const int chunk_offset = ci * chunk_cap;
-                                const int cur = std::min(chunk_cap, pass_toks - chunk_offset);
-                                const int pos0 = req.start_pos + done + chunk_offset;
-                                const bool sparse = wants_sparse_dsa(pos0 + cur, model_);
-                                float* st_ptr =
-                                    pass_streams + static_cast<std::size_t>(chunk_offset) *
-                                                       static_cast<std::size_t>(model_.hc_count) *
-                                                       static_cast<std::size_t>(dim);
-                                nn::Ctx pc = nn::Ctx::over(
+                            const seppia::kernels::moe::Shape mshape = make_latent_moe_shape(arch, model_);
+                            const seppia::kernels::moe::Workspace moe_workspace{
+                                state_->moe_scratch, state_->moe_scratch_bytes,
+                                state_->moe_counters, state_->moe_counter_bytes};
+                            auto make_chunk_ctx = [&] {
+                                return nn::Ctx::over(
                                     state_->prefill_scratch.data(),
                                     state_->prefill_scratch.capacity_bytes(), s, {},
                                     {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
-                                nn::Tensor<float> streams_t{st_ptr, cur * model_.hc_count, dim};
-                                auto x_mixer = pc.alloc<__nv_bfloat16>(cur, dim);
-                                auto mixer_out = pc.alloc<__nv_bfloat16>(cur, dim);
-                                auto x_ffn = pc.alloc<__nv_bfloat16>(cur, dim);
-                                auto x_moe_pre = pc.alloc<__nv_bfloat16>(cur, dim);
-                                nn::Tensor<__nv_bfloat16> x_lat_t{
-                                    pass_x_lat + static_cast<std::size_t>(chunk_offset) * lat_dim,
-                                    cur, arch.moe_latent_dim};
-                                int32_t* const c_idx =
-                                    pass_idx + static_cast<std::size_t>(chunk_offset) * top_k;
-                                float* const c_wts =
-                                    pass_wts + static_cast<std::size_t>(chunk_offset) * top_k;
-                                float* const c_lat_out =
-                                    pass_lat_out_f32 +
-                                    static_cast<std::size_t>(chunk_offset) * lat_dim;
-                                emit_moe_block_pre_waves(pc, b, streams_t, x_mixer, mixer_out,
-                                                         x_ffn, x_moe_pre, cur, pos0, sparse,
-                                                         block_table, max_pages, slot_id,
-                                                         spill_stage, x_lat_t, c_idx, c_wts,
-                                                         c_lat_out);
+                            };
+                            const nn::MoE moe =
+                                make_latent_moe(lw.moe, mshape, facts(), paths(), model_);
+                            const bool pre_moe_shortcut = arch.shortcut_moe_pos1;
+
+                            struct ChunkSlice {
+                                int rows;
+                                int pos0;
+                                nn::Tensor<float> streams;
+                                nn::Tensor<__nv_bfloat16> x_lat;
+                                int32_t* idx;
+                                float* wts;
+                                float* lat_out;
+                                __nv_bfloat16* taps;
+                            };
+                            auto slice_chunk = [&](int chunk_index) {
+                                const int chunk_offset = chunk_index * chunk_cap;
+                                const int rows = std::min(chunk_cap, pass_toks - chunk_offset);
+                                const auto offset_u = static_cast<std::size_t>(chunk_offset);
+                                float* streams_ptr =
+                                    pass_streams + offset_u *
+                                                       static_cast<std::size_t>(model_.hc_count) *
+                                                       static_cast<std::size_t>(dim);
+                                __nv_bfloat16* const chunk_taps =
+                                    pass_taps != nullptr
+                                        ? (pass_taps + offset_u *
+                                                           static_cast<std::size_t>(num_taps_) *
+                                                           static_cast<std::size_t>(dim))
+                                        : nullptr;
+                                return ChunkSlice{
+                                    rows,
+                                    req.start_pos + done + chunk_offset,
+                                    {streams_ptr, rows * model_.hc_count, dim},
+                                    {pass_x_lat + offset_u * lat_dim, rows, arch.moe_latent_dim},
+                                    pass_idx + offset_u * top_k,
+                                    pass_wts + offset_u * top_k,
+                                    pass_lat_out_f32 + offset_u * lat_dim,
+                                    chunk_taps,
+                                };
+                            };
+
+                            for (int chunk_index = 0; chunk_index < num_chunks; ++chunk_index) {
+                                const auto slice = slice_chunk(chunk_index);
+                                nn::Ctx chunk_ctx = make_chunk_ctx();
+                                auto x_mixer = chunk_ctx.alloc<__nv_bfloat16>(slice.rows, dim);
+                                auto mixer_out = chunk_ctx.alloc<__nv_bfloat16>(slice.rows, dim);
+                                auto x_ffn = chunk_ctx.alloc<__nv_bfloat16>(slice.rows, dim);
+                                auto x_moe_pre = chunk_ctx.alloc<__nv_bfloat16>(slice.rows, dim);
+                                const kernels::WideResOutSpec o0{
+                                    .read_w3 = lw.hc_attn.read,
+                                    .norm_w = lw.attn_norm,
+                                    .out_bf16 = x_mixer.data,
+                                };
+                                if (pre_moe_shortcut) {
+                                    const kernels::WideResOutSpec o1{
+                                        .read_w3 = lw.hc_moe_read,
+                                        .norm_w = lw.ffn_pre_exp_norm,
+                                        .out_bf16 = x_moe_pre.data,
+                                    };
+                                    kernels::wide_res_read_norm_dual(
+                                        slice.streams.data, o0, o1, slice.rows, dim, model_.rms_norm_eps,
+                                        s, false, false);
+                                } else {
+                                    kernels::wide_res_read_norm(
+                                        slice.streams.data, o0.read_w3, o0.norm_w, o0.out_bf16, slice.rows,
+                                        dim, model_.rms_norm_eps, s, nullptr, nullptr, false, false,
+                                        false);
+                                }
+                                {
+                                    auto mixer_sc = chunk_ctx.scope();
+                                    if (lw.mixer == MixerKind::gdp) {
+                                        run_gdp_block(chunk_ctx, lw, x_mixer, mixer_out, slice.rows, true,
+                                                      false, nullptr, 1, slot_id);
+                                    } else {
+                                        run_dsa_block(chunk_ctx, lw, x_mixer, mixer_out, slice.rows, slice.pos0,
+                                                      nullptr, true,
+                                                      wants_sparse_dsa(slice.pos0 + slice.rows, model_),
+                                                      block_table, max_pages, nullptr, 1, slot_id);
+                                    }
+                                }
+                                const kernels::WideResOutSpec ffn_o0{
+                                    .read_w3 = lw.hc_ffn.read,
+                                    .norm_w = lw.ffn_norm,
+                                    .out_bf16 = x_ffn.data,
+                                };
+                                kernels::wide_res_write_mix_read_norm(
+                                    slice.streams.data, lw.hc_attn.mix, lw.hc_attn.write,
+                                    mixer_out.data, nullptr, nullptr, ffn_o0, nullptr, slice.rows, dim,
+                                    model_.rms_norm_eps, s, false, false);
+                                const nn::Tensor<const __nv_bfloat16> x_routed =
+                                    pre_moe_shortcut ? x_moe_pre : x_ffn;
+                                nn::Linear{lw.moe.latent_down, nullptr, &facts(), &paths()}.forward(
+                                    chunk_ctx, x_routed, slice.x_lat);
+                                {
+                                    auto rsc = chunk_ctx.scope();
+                                    auto router_logits = chunk_ctx.alloc<float>(slice.rows, model_.experts);
+                                    {
+                                        auto gsc = chunk_ctx.scope();
+                                        auto blas_ws =
+                                            chunk_ctx.alloc_ws(seppia::kernels::blas::k_default_workspace_bytes);
+                                        seppia::kernels::blas::bf16_gemm(
+                                            x_routed.data, model_.hidden, lw.moe.router_w,
+                                            model_.hidden, router_logits.data, model_.experts, true,
+                                            slice.rows, model_.experts, model_.hidden, blas_ws.data,
+                                            blas_ws.bytes, s, paths().prefill_gemm, facts().sms);
+                                    }
+                                    seppia::kernels::moe::topk(router_logits.data, lw.moe.router_bias,
+                                                       slice.rows, slice.idx, slice.wts, nullptr, s, mshape,
+                                                       model_.router_score,
+                                                       model_.routed_scaling_factor, nullptr,
+                                                       nullptr);
+                                }
+                                if (state_->active_spill_prefill != nullptr) {
+                                    state_->active_spill_prefill->record_pe128(
+                                        lw.moe.spill_index, slice.rows, slice.idx, s);
+                                }
+                                moe.prefill_staged_wave_chunk(
+                                    chunk_ctx,
+                                    {slice.x_lat.data, slice.rows, arch.moe_latent_dim},
+                                    slice.idx, slice.wts, lw.moe.experts, spill_stage.slot_table_dev, 0,
+                                    std::numeric_limits<int>::max(), true, slice.lat_out, moe_workspace,
+                                    spill_stage);
                             }
 
                             for (int w = 0; w < spill_stage.wave_count; ++w) {
@@ -600,65 +705,64 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
                                     out.processed_tokens = done;
                                     return out;
                                 }
-                                const weights::Expert wave_ex =
-                                    spill_stage.prepare_wave(spill_stage.wave_ctx, w, s);
+                                const weights::Expert wave_experts =
+                                    spill_stage.waves->prepare_wave(w, s);
                                 const int slot_begin = w * spill_stage.wave_slots;
                                 const int slot_end = slot_begin + spill_stage.wave_slots;
-                                for (int ci = 0; ci < num_chunks; ++ci) {
-                                    const int chunk_offset = ci * chunk_cap;
-                                    const int cur = std::min(chunk_cap, pass_toks - chunk_offset);
-                                    nn::Ctx pc = nn::Ctx::over(
-                                        state_->prefill_scratch.data(),
-                                        state_->prefill_scratch.capacity_bytes(), s, {},
-                                        {state_->q8_workspace.data(),
-                                         state_->q8_workspace.bytes()});
-                                    nn::Tensor<const __nv_bfloat16> x_lat_t{
-                                        pass_x_lat +
-                                            static_cast<std::size_t>(chunk_offset) * lat_dim,
-                                        cur, arch.moe_latent_dim};
-                                    const int32_t* const c_idx =
-                                        pass_idx + static_cast<std::size_t>(chunk_offset) * top_k;
-                                    const float* const c_wts =
-                                        pass_wts + static_cast<std::size_t>(chunk_offset) * top_k;
-                                    float* const c_lat_out =
-                                        pass_lat_out_f32 +
-                                        static_cast<std::size_t>(chunk_offset) * lat_dim;
-                                    emit_moe_block_wave_chunk(pc, b, x_lat_t, c_idx, c_wts,
-                                                              wave_ex, slot_begin, slot_end,
-                                                              c_lat_out, spill_stage);
+                                for (int chunk_index = 0; chunk_index < num_chunks; ++chunk_index) {
+                                    const auto slice = slice_chunk(chunk_index);
+                                    nn::Ctx chunk_ctx = make_chunk_ctx();
+                                    moe.prefill_staged_wave_chunk(
+                                        chunk_ctx,
+                                        {slice.x_lat.data, slice.rows, arch.moe_latent_dim},
+                                        slice.idx, slice.wts, wave_experts, spill_stage.miss_slot_map_dev,
+                                        slot_begin, slot_end, false, slice.lat_out, moe_workspace, spill_stage);
                                 }
-                                if (spill_stage.finish_wave != nullptr) {
-                                    spill_stage.finish_wave(spill_stage.wave_ctx, w, s);
-                                }
+                                spill_stage.waves->finish_wave(w, s);
                             }
 
-                            for (int ci = 0; ci < num_chunks; ++ci) {
-                                const int chunk_offset = ci * chunk_cap;
-                                const int cur = std::min(chunk_cap, pass_toks - chunk_offset);
-                                float* st_ptr =
-                                    pass_streams + static_cast<std::size_t>(chunk_offset) *
-                                                       static_cast<std::size_t>(model_.hc_count) *
-                                                       static_cast<std::size_t>(dim);
-                                nn::Ctx pc = nn::Ctx::over(
-                                    state_->prefill_scratch.data(),
-                                    state_->prefill_scratch.capacity_bytes(), s, {},
-                                    {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
-                                nn::Tensor<float> streams_t{st_ptr, cur * model_.hc_count, dim};
-                                auto x_ffn = pc.alloc<__nv_bfloat16>(cur, dim);
-                                auto ffn_out = pc.alloc<__nv_bfloat16>(cur, dim);
-                                auto moe_routed_out = pc.alloc<__nv_bfloat16>(cur, dim);
-                                const float* const c_lat_out =
-                                    pass_lat_out_f32 +
-                                    static_cast<std::size_t>(chunk_offset) * lat_dim;
-                                __nv_bfloat16* const chunk_taps =
-                                    pass_taps != nullptr
-                                        ? (pass_taps + static_cast<std::size_t>(chunk_offset) *
-                                                           static_cast<std::size_t>(num_taps_) *
-                                                           static_cast<std::size_t>(dim))
-                                        : nullptr;
-                                emit_moe_block_post_waves(pc, b, streams_t, x_ffn, ffn_out,
-                                                          moe_routed_out, c_lat_out, cur,
-                                                          chunk_taps);
+                            const weights::edit::Visit mlp_edit = edit_plan_.mlp_at(b);
+                            const float* steer_f32 =
+                                mlp_edit.has_steer() ? mlp_edit.steer_vec : nullptr;
+                            const int tap_slot =
+                                (num_taps_ > 0 && b < static_cast<int>(tap_slot_.size()))
+                                    ? tap_slot_[static_cast<std::size_t>(b)]
+                                    : -1;
+                            const float* const tap_read_w3 =
+                                (b + 1 < n_blocks)
+                                    ? weights_->layers[static_cast<std::size_t>(b + 1)].hc_attn.read
+                                    : weights_->hc_head_read;
+                            for (int chunk_index = 0; chunk_index < num_chunks; ++chunk_index) {
+                                const auto slice = slice_chunk(chunk_index);
+                                nn::Ctx chunk_ctx = make_chunk_ctx();
+                                auto x_ffn = chunk_ctx.alloc<__nv_bfloat16>(slice.rows, dim);
+                                auto ffn_out = chunk_ctx.alloc<__nv_bfloat16>(slice.rows, dim);
+                                auto moe_routed_out = chunk_ctx.alloc<__nv_bfloat16>(slice.rows, dim);
+                                auto lat_norm = chunk_ctx.alloc<__nv_bfloat16>(slice.rows,
+                                                                        arch.moe_latent_dim);
+                                seppia::kernels::norm::rms_norm(slice.lat_out, lw.moe.routed_norm, slice.rows,
+                                                        arch.moe_latent_dim, model_.rms_norm_eps,
+                                                        lat_norm.data, s);
+                                nn::Linear{lw.moe.latent_up, nullptr, &facts(), &paths()}.forward(
+                                    chunk_ctx, lat_norm, moe_routed_out);
+                                kernels::wide_res_read_norm(
+                                    slice.streams.data, lw.hc_ffn.read, lw.ffn_norm, x_ffn.data,
+                                    slice.rows, dim, model_.rms_norm_eps, s, nullptr, nullptr, false,
+                                    false, false);
+                                run_sqrelu_mlp(chunk_ctx, lw.moe.shared_w1, lw.moe.shared_w2,
+                                               arch.act_clamp, x_ffn, nullptr, ffn_out, facts(),
+                                               paths());
+                                kernels::wide_res_write_mix(
+                                    slice.streams.data, lw.hc_ffn.mix, lw.hc_ffn.write, ffn_out.data,
+                                    moe_routed_out.data, slice.rows, dim, s, steer_f32, false);
+                                if (slice.taps != nullptr && tap_slot >= 0) {
+                                    void* const tap_ptr = static_cast<void*>(
+                                        slice.taps + static_cast<std::size_t>(tap_slot) *
+                                                      static_cast<std::size_t>(dim));
+                                    kernels::wide_res_read_bf16(slice.streams.data, tap_read_w3,
+                                                                   tap_ptr, num_taps_ * dim, slice.rows,
+                                                                   dim, s, false);
+                                }
                             }
                             continue;
                         }

@@ -665,26 +665,6 @@ class Model final : public models::Model {
                                 const LayerWeights* next_lw = nullptr,
                                 nn::Tensor<__nv_bfloat16> final_y_out = {},
                                 __nv_bfloat16* taps_out = nullptr,
-                                const kernels::TreeSpec* tree_spec_dev = nullptr);
-    void emit_moe_block_pre_waves(nn::Ctx& c, int block_idx, nn::Tensor<float> streams,
-                                  nn::Tensor<__nv_bfloat16> x_mixer,
-                                  nn::Tensor<__nv_bfloat16> mixer_out,
-                                  nn::Tensor<__nv_bfloat16> x_ffn,
-                                  nn::Tensor<__nv_bfloat16> x_moe_pre, int rows, int pos0,
-                                  bool sparse_dsa, const int32_t* block_table, int max_pages,
-                                  int slot_id, const weights::PrefillMissStage& spill_stage,
-                                  nn::Tensor<__nv_bfloat16> x_lat_out, int32_t* idx_out,
-                                  float* wts_out, float* lat_out_f32);
-    void emit_moe_block_wave_chunk(nn::Ctx& c, int block_idx,
-                                   nn::Tensor<const __nv_bfloat16> x_lat, const int32_t* idx_dev,
-                                   const float* wts_dev, const weights::Expert& wave_experts,
-                                   int slot_begin, int slot_end, float* lat_out_f32,
-                                   const weights::PrefillMissStage& spill_stage);
-    void emit_moe_block_post_waves(nn::Ctx& c, int block_idx, nn::Tensor<float> streams,
-                                   nn::Tensor<__nv_bfloat16> x_ffn,
-                                   nn::Tensor<__nv_bfloat16> ffn_out,
-                                   nn::Tensor<__nv_bfloat16> moe_routed_out,
-                                   const float* lat_out_f32, int rows, __nv_bfloat16* taps_out);
                                 const seppia::kernels::TreeSpec* tree_spec_dev = nullptr);
     void run_gdp_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
                        nn::Tensor<__nv_bfloat16> out, int rows, bool is_prefill, bool defer_gdp,
@@ -725,5 +705,43 @@ class Model final : public models::Model {
     uint64_t step_graph_captures_ = 0;
     LayerDumpCallback layer_dump_cb_;
 };
+
+constexpr seppia::kernels::moe::Shape make_latent_moe_shape(const ArchConfig& arch,
+                                                            const ModelConfig& model) noexcept {
+    return seppia::kernels::moe::Shape{
+        .hidden = arch.moe_latent_dim,
+        .inter = arch.moe_inter_size,
+        .experts = model.experts,
+        .top_k = model.top_k,
+        .softcap_act = false,
+        .swiglu_limit = 0.0f,
+        .act = Activation::squared_relu_tanh,
+        .act_clamp = arch.act_clamp,
+    };
+}
+
+inline nn::MoE make_latent_moe(const LatentMoeWeights& moe_w,
+                               const seppia::kernels::moe::Shape& mshape,
+                               const gpu::Facts& facts, const gpu::Paths& paths,
+                               const ModelConfig& model, bool with_lora = false) noexcept {
+    return nn::MoE{
+        .experts = moe_w.experts,
+        .router_w = nullptr,
+        .router_bias = moe_w.router_bias,
+        .facts = &facts,
+        .paths = &paths,
+        .shape = mshape,
+        .blas_workspace_bytes = seppia::kernels::blas::k_default_workspace_bytes,
+        .lora = (with_lora && !moe_w.expert_lora.empty()) ? &moe_w.expert_lora : nullptr,
+        .router_score = model.router_score,
+        .routed_scaling_factor = model.routed_scaling_factor,
+        .router_bias_alt = nullptr,
+    };
+}
+
+void run_sqrelu_mlp(nn::Ctx& c, const weights::Dense& w1, const weights::Dense& w2, float act_clamp,
+                    nn::Tensor<const __nv_bfloat16> x, const seppia::kernels::dense::Q8Scratch* x_q8,
+                    nn::Tensor<__nv_bfloat16> out, const gpu::Facts& facts,
+                    const gpu::Paths& paths);
 
 }  // namespace seppia::models::nemochonk
