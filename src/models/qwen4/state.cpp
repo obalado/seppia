@@ -519,8 +519,11 @@ void Model::allocate_batch_state(const PoolConfig& cfg) {
     for (auto& p : state_->host_slot_ple_prev) p.fill(-1);
     state_->rope_pos_delta.fill(0);
 
-    state_->batch_sampler.init(model_.vocab_size, slots, max_rows, stream_.get(), 0.0f, max_rows,
-                               k_graph_top_k);
+    const bool has_drafter = cfg_.enable_spec || drafter_ != nullptr;
+    const int sampler_max_rows =
+        std::max(max_rows, has_drafter ? k_max_decode_m : 1);
+    state_->batch_sampler.init(model_.vocab_size, slots, sampler_max_rows, stream_.get(), 0.0f,
+                               sampler_max_rows, k_graph_top_k);
 }
 
 void Model::init_batch_pool(const PoolConfig& cfg) {

@@ -281,11 +281,13 @@ struct SpecSession {
             rt.solo_draft_policy_.has_offloaded_experts() != has_offloaded) {
             rt.solo_draft_policy_.configure(has_offloaded);
         }
-        if (!rt.state_->batch_sampler.is_initialized()) {
-            const int max_rows = std::max(k_max_decode_m, rt.state_->gdn_stash_max_rows);
+        if (!rt.state_->batch_sampler.is_initialized() ||
+            rt.state_->batch_sampler.max_rows() < k_max_decode_m) {
+            rt.clear_all_graphs();
+            const int need_max_rows = std::max(k_max_decode_m, rt.state_->gdn_stash_max_rows);
             rt.state_->batch_sampler.init(rt.model_.vocab_size,
-                                          std::max(1, rt.state_->slots.max_slots), max_rows,
-                                          rt.stream_.get(), 0.0f, max_rows, k_graph_top_k);
+                                          std::max(1, rt.state_->slots.max_slots), need_max_rows,
+                                          rt.stream_.get(), 0.0f, need_max_rows, k_graph_top_k);
         }
         rt.state_->cur_pos = start_pos;
         if (!rt.state_->slots.host_slot_pos.empty()) rt.state_->slots.host_slot_pos[0] = start_pos;
