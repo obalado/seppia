@@ -23,6 +23,7 @@
 #include <memory>
 #include <span>
 #include <type_traits>
+#include <vector>
 
 namespace seppia::models {
 class Sampler;
@@ -67,7 +68,7 @@ struct VerifyConfig {
     int* slot0_pos = nullptr;
     int* cur_pos = nullptr;
     const uint16_t* taps_dev = nullptr;
-    std::span<const int32_t> slot0_pages{};
+    const std::vector<int32_t>* slot0_pages = nullptr;
     Stream stream = nullptr;
     int vocab_size = 0;
     int max_ctx_tokens = 0;

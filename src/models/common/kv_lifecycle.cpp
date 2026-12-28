@@ -424,7 +424,13 @@ void KvSlots::set_slot_pages(std::int32_t slot_id, std::span<const std::int32_t>
                  "KvSlots::set_slot_pages: slot_id out of range");
     SEPPIA_CHECK(static_cast<int>(page_ids.size()) <= max_pages_per_slot,
                  "KvSlots::set_slot_pages: page_ids exceeds max_pages_per_slot");
-    host_slot_pages[static_cast<std::size_t>(slot_id)].assign(page_ids.begin(), page_ids.end());
+    auto& dst_pages = host_slot_pages[static_cast<std::size_t>(slot_id)];
+    if (page_ids.empty()) {
+        dst_pages.clear();
+    } else if (page_ids.data() != dst_pages.data() || page_ids.size() != dst_pages.size()) {
+        std::vector<std::int32_t> copy(page_ids.begin(), page_ids.end());
+        dst_pages = std::move(copy);
+    }
     if (page_ids.empty() || dev_block_tables == nullptr) return;
     std::int32_t* const dst = dev_block_tables + static_cast<std::size_t>(slot_id) *
                                                      static_cast<std::size_t>(max_pages_per_slot);

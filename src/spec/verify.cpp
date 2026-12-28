@@ -342,6 +342,8 @@ models::SpecStats run_verify(VerifyModel& vm, const VerifyConfig& cfg,
                     const int n_f = static_cast<int>(pf.emitted.size());
                     SEPPIA_CHECK(cfg.model != nullptr,
                                  "spec::run_verify: model required for forced tokens");
+                    const std::vector<int32_t> pages_copy =
+                        cfg.slot0_pages != nullptr ? *cfg.slot0_pages : std::vector<int32_t>{};
                     const models::PrefillResult pr = cfg.model->prefill(
                         models::PrefillRequest{
                             .tokens = pf.feed,
@@ -349,7 +351,7 @@ models::SpecStats run_verify(VerifyModel& vm, const VerifyConfig& cfg,
                             .record_taps = cfg.has_taps,
                             .cancel = cancel,
                             .slot_id = 0,
-                            .page_ids = cfg.slot0_pages,
+                            .page_ids = pages_copy,
                             .total_seq_tokens = round_pos + n_f,
                             .wants_logits = false,
                         },

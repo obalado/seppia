@@ -1225,9 +1225,9 @@ SpecStats Model::run_spec_decode(
 
     const ctrl::Widths widths = pack_verify_widths(verify_widths_);
     const int max_verify_w = verify_widths_.back();
-    std::span<const int32_t> slot0_pages{};
+    const std::vector<int32_t>* slot0_pages = nullptr;
     if (state_->batch_pool_initialized && !state_->slots.host_slot_pages.empty()) {
-        slot0_pages = state_->slots.host_slot_pages[0];
+        slot0_pages = &state_->slots.host_slot_pages[0];
     }
 
     const spec::VerifyConfig cfg{
